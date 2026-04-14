@@ -13,5 +13,5 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-export * as Dao from "./managed/dao/contract/index.js";
-export * from "./dao-witnesses";
+export * as PrivateCommerce from "./managed/private-commerce/contract/index.js";
+export * from "./commerce-witnesses.js";

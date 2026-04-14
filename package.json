@@ -1,10 +1,10 @@
 {
-  "name": "example-dao",
-  "version": "2.0.2",
+  "name": "private-commerce-demo",
+  "version": "0.1.0",
+  "description": "Privacy-preserving commerce demo using Midnight Compact smart contracts",
   "private": true,
   "type": "module",
   "workspaces": [
-    "dao-cli",
     "contract"
   ],
   "devDependencies": {

@@ -1,6 +1,6 @@
 {
-  "name": "@midnight-ntwrk/dao-contract",
-  "version": "0.2.0",
+  "name": "@midnight-ntwrk/private-commerce-contract",
+  "version": "0.1.0",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -16,10 +16,11 @@
     }
   },
   "scripts": {
-    "compact": "compact compile src/dao.compact src/managed/dao",
+    "compact": "compact compile src/PrivateCommerce.compact src/managed/private-commerce",
+    "compact:dao": "compact compile src/dao.compact src/managed/dao",
     "test": "vitest run",
     "test:compile": "npm run compact && vitest run",
-    "build": "rm -rf dist && tsc --project tsconfig.build.json && cp -Rf ./src/managed ./dist/managed && cp ./src/dao.compact ./dist",
+    "build": "rm -rf dist && tsc --project tsconfig.build.json && cp -Rf ./src/managed ./dist/managed && cp ./src/PrivateCommerce.compact ./dist",
     "lint": "eslint src",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }

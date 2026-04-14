@@ -1,0 +1,716 @@
+pragma language_version >= 0.20;
+
+import CompactStandardLibrary;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PRIVATE COMMERCE CONTRACT - Privacy-Preserving Order State Machine
+// ═══════════════════════════════════════════════════════════════════════════
+// 
+// This contract demonstrates selective disclosure using zero-knowledge proofs.
+// It verifies each participant completed their role without exposing sensitive data.
+//
+// Security Features:
+// 1. ALL sensitive data passed as witness inputs (never stored in clear)
+// 2. ONLY commitments (hashes) stored on-chain
+// 3. Nullifiers derived INSIDE circuits to prevent replay attacks
+// 4. Domain-separated hashes for each commitment type
+// 5. Strict state machine transitions enforced
+//
+// Flow:
+//   Buyer → Merchant → Courier → Return
+//   Created → Paid → MerchantAccepted → Shipped → OutForDelivery → Delivered
+//   (Optional) → ReturnRequested → ReturnApproved → Returned → Closed
+//
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ORDER STATUS STATE MACHINE
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum OrderStatus {
+  Created,
+  Paid,
+  MerchantAccepted,
+  Shipped,
+  OutForDelivery,
+  Delivered,
+  ReturnRequested,
+  ReturnApproved,
+  Returned,
+  Closed
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ORDER STATE STRUCT - Stores only commitments, never raw data
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct OrderState {
+  status: OrderStatus;
+  buyerCommitment: Bytes<32>;
+  paymentCommitment: Bytes<32>;
+  shippingCommitment: Bytes<32>;
+  merchantCommitment: Bytes<32>;
+  shipmentCommitment: Bytes<32>;
+  courierCommitment: Bytes<32>;
+  returnCommitment: Bytes<32>;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PREIMAGE STRUCTS FOR DOMAIN-SEPARATED HASHING
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct PaymentPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+  paymentRef: Bytes<32>;
+}
+
+struct ShippingPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+  shippingAddr: Bytes<32>;
+}
+
+struct BuyerNullifierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+struct MerchantPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+struct ShipmentPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+  trackingNum: Bytes<32>;
+}
+
+struct ShipmentNullifierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+struct CourierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+  routeToken: Bytes<32>;
+}
+
+struct DeliveryNullifierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+struct ReturnNullifierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+struct ReturnPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+  returnDest: Bytes<32>;
+}
+
+struct ReturnReceiptNullifierPreimage {
+  domainSep: Bytes<8>;
+  orderId: Field;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// WITNESSES - Private data providers (off-chain)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Buyer's secret key
+witness get_buyer_secret(): Bytes<32>;
+
+// Merchant's secret key
+witness get_merchant_secret(): Bytes<32>;
+
+// Courier's secret key
+witness get_courier_secret(): Bytes<32>;
+
+// Payment reference (e.g., transaction hash)
+witness get_payment_reference(): Bytes<32>;
+
+// Shipping address (hashed off-chain, passed as commitment input)
+witness get_shipping_address(): Bytes<32>;
+
+// Item details
+witness get_item_id(): Field;
+witness get_quantity(): Uint<32>;
+
+// Tracking number
+witness get_tracking_number(): Bytes<32>;
+
+// Route token for courier access
+witness get_route_token(): Bytes<32>;
+
+// Return destination address
+witness get_return_destination(): Bytes<32>;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LEDGER STATE - Public on-chain state (only commitments, never raw data)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Order counter
+export ledger orderCount: Counter;
+
+// Orders stored by orderId - contains ONLY commitments
+export ledger orders: Map<Field, OrderState>;
+
+// Global nullifier set - prevents replay attacks across all operations
+export ledger usedNullifiers: Set<Bytes<32>>;
+
+// Contract initialization flag
+export ledger contractInitialized: Map<Field, Boolean>;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// COMMITMENT DERIVATION CIRCUITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Derive buyer commitment from secret
+circuit derive_buyer_commitment(buyerSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  return persistentCommit<Bytes<8>>(pad(8, "BUYER"), buyerSecret);
+}
+
+// Derive payment commitment
+circuit derive_payment_commitment(orderId: Field, paymentRef: Bytes<32>): Bytes<32> {
+  const preimage = PaymentPreimage {
+    domainSep: pad(8, "PAYMENT"),
+    orderId: orderId,
+    paymentRef: paymentRef
+  };
+  return persistentCommit<PaymentPreimage>(preimage, pad(32, ""));
+}
+
+// Derive shipping commitment
+circuit derive_shipping_commitment(orderId: Field, shippingAddr: Bytes<32>): Bytes<32> {
+  const preimage = ShippingPreimage {
+    domainSep: pad(8, "SHIPPING"),
+    orderId: orderId,
+    shippingAddr: shippingAddr
+  };
+  return persistentCommit<ShippingPreimage>(preimage, pad(32, ""));
+}
+
+// Derive buyer nullifier (prevents double order creation)
+circuit derive_buyer_nullifier(buyerSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = BuyerNullifierPreimage {
+    domainSep: pad(8, "BUY_ORD"),
+    orderId: orderId
+  };
+  return persistentCommit<BuyerNullifierPreimage>(preimage, buyerSecret);
+}
+
+// Derive merchant commitment
+circuit derive_merchant_commitment(merchantSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = MerchantPreimage {
+    domainSep: pad(8, "MERCHANT"),
+    orderId: orderId
+  };
+  return persistentCommit<MerchantPreimage>(preimage, merchantSecret);
+}
+
+// Derive shipment commitment
+circuit derive_shipment_commitment(orderId: Field, trackingNum: Bytes<32>): Bytes<32> {
+  const preimage = ShipmentPreimage {
+    domainSep: pad(8, "SHIPMENT"),
+    orderId: orderId,
+    trackingNum: trackingNum
+  };
+  return persistentCommit<ShipmentPreimage>(preimage, pad(32, ""));
+}
+
+// Derive shipment nullifier
+circuit derive_shipment_nullifier(merchantSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = ShipmentNullifierPreimage {
+    domainSep: pad(8, "SHIP_NUL"),
+    orderId: orderId
+  };
+  return persistentCommit<ShipmentNullifierPreimage>(preimage, merchantSecret);
+}
+
+// Derive courier commitment
+circuit derive_courier_commitment(orderId: Field, routeToken: Bytes<32>): Bytes<32> {
+  const preimage = CourierPreimage {
+    domainSep: pad(8, "COURIER"),
+    orderId: orderId,
+    routeToken: routeToken
+  };
+  return persistentCommit<CourierPreimage>(preimage, pad(32, ""));
+}
+
+// Derive delivery nullifier
+circuit derive_delivery_nullifier(courierSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = DeliveryNullifierPreimage {
+    domainSep: pad(8, "DELIVERY"),
+    orderId: orderId
+  };
+  return persistentCommit<DeliveryNullifierPreimage>(preimage, courierSecret);
+}
+
+// Derive return request nullifier
+circuit derive_return_nullifier(buyerSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = ReturnNullifierPreimage {
+    domainSep: pad(8, "RET_REQ"),
+    orderId: orderId
+  };
+  return persistentCommit<ReturnNullifierPreimage>(preimage, buyerSecret);
+}
+
+// Derive return commitment
+circuit derive_return_commitment(orderId: Field, returnDest: Bytes<32>): Bytes<32> {
+  const preimage = ReturnPreimage {
+    domainSep: pad(8, "RETURN"),
+    orderId: orderId,
+    returnDest: returnDest
+  };
+  return persistentCommit<ReturnPreimage>(preimage, pad(32, ""));
+}
+
+// Derive return receipt nullifier
+circuit derive_return_receipt_nullifier(merchantSecret: Bytes<32>, orderId: Field): Bytes<32> {
+  const preimage = ReturnReceiptNullifierPreimage {
+    domainSep: pad(8, "RET_DONE"),
+    orderId: orderId
+  };
+  return persistentCommit<ReturnReceiptNullifierPreimage>(preimage, merchantSecret);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// INITIALIZATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+export circuit initialize_contract(): [] {
+  assert(
+    !contractInitialized.member(0 as Field) || !contractInitialized.lookup(0 as Field),
+    "Contract already initialized"
+  );
+  contractInitialized.insert(0 as Field, true);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 1: createPrivateOrder
+// ═══════════════════════════════════════════════════════════════════════════
+// Buyer creates an order with payment and shipping commitments
+// Witness: buyerSecret, paymentReference, shippingAddress, itemId, quantity
+// Effects: stores commitments, marks nullifier used, sets status = Paid
+
+export circuit createPrivateOrder(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get witness inputs (private data - never stored in clear)
+  const buyerSecret = get_buyer_secret();
+  const paymentRef = get_payment_reference();
+  const shippingAddr = get_shipping_address();
+  const itemId = get_item_id();
+  const quantity = get_quantity();
+  
+  // Derive commitments INSIDE circuit
+  const buyerCommitment = derive_buyer_commitment(buyerSecret, orderId);
+  const paymentCommitment = derive_payment_commitment(orderId, paymentRef);
+  const shippingCommitment = derive_shipping_commitment(orderId, shippingAddr);
+  
+  // Derive nullifier to prevent replay
+  const buyerNullifier = derive_buyer_nullifier(buyerSecret, orderId);
+  
+  // Check nullifier hasn't been used
+  assert(!usedNullifiers.member(disclose(buyerNullifier)), "Order already created by this buyer");
+  
+  // Create initial order state with commitments only
+  const newOrder = OrderState {
+    status: OrderStatus.Paid,
+    buyerCommitment: disclose(buyerCommitment),
+    paymentCommitment: disclose(paymentCommitment),
+    shippingCommitment: disclose(shippingCommitment),
+    merchantCommitment: pad(32, ""),
+    shipmentCommitment: pad(32, ""),
+    courierCommitment: pad(32, ""),
+    returnCommitment: pad(32, "")
+  };
+  
+  // Store order and mark nullifier used
+  orders.insert(oid, newOrder);
+  usedNullifiers.insert(disclose(buyerNullifier));
+  orderCount.increment(1);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 2: acceptOrder
+// ═══════════════════════════════════════════════════════════════════════════
+// Merchant accepts the order
+// Witness: merchantSecret
+// Checks: status == Paid
+// Effects: stores merchantCommitment, sets status = MerchantAccepted
+
+export circuit acceptOrder(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.Paid, "Order must be in Paid status");
+  
+  // Get merchant secret from witness
+  const merchantSecret = get_merchant_secret();
+  
+  // Derive merchant commitment
+  const merchantCommitment = derive_merchant_commitment(merchantSecret, orderId);
+  
+  // Update order with merchant commitment
+  const updatedOrder = OrderState {
+    status: OrderStatus.MerchantAccepted,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: disclose(merchantCommitment),
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 3: submitShipment
+// ═══════════════════════════════════════════════════════════════════════════
+// Merchant submits shipment with tracking
+// Witness: trackingNumber, merchantSecret
+// Checks: status == MerchantAccepted, nullifier not used
+// Effects: stores shipmentCommitment, marks nullifier used, sets status = Shipped
+
+export circuit submitShipment(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.MerchantAccepted, "Order must be in MerchantAccepted status");
+  
+  // Get witness inputs
+  const trackingNum = get_tracking_number();
+  const merchantSecret = get_merchant_secret();
+  
+  // Derive shipment commitment and nullifier
+  const shipmentCommitment = derive_shipment_commitment(orderId, trackingNum);
+  const shipmentNullifier = derive_shipment_nullifier(merchantSecret, orderId);
+  
+  // Check nullifier hasn't been used
+  assert(!usedNullifiers.member(disclose(shipmentNullifier)), "Shipment already submitted");
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.Shipped,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: disclose(shipmentCommitment),
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+  usedNullifiers.insert(disclose(shipmentNullifier));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 4: authorizeCourierAccess
+// ═══════════════════════════════════════════════════════════════════════════
+// Merchant authorizes courier with route-level access only
+// Witness: routeToken, merchantSecret
+// Checks: status == Shipped
+// Effects: stores courierCommitment, sets status = OutForDelivery
+
+export circuit authorizeCourierAccess(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.Shipped, "Order must be in Shipped status");
+  
+  // Get witness inputs
+  const routeToken = get_route_token();
+  const merchantSecret = get_merchant_secret();
+  
+  // Verify merchant identity by checking commitment matches
+  const expectedMerchantCommitment = derive_merchant_commitment(merchantSecret, orderId);
+  assert(
+    disclose(expectedMerchantCommitment) == order.merchantCommitment,
+    "Invalid merchant credentials"
+  );
+  
+  // Derive courier commitment
+  const courierCommitment = derive_courier_commitment(orderId, routeToken);
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.OutForDelivery,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: disclose(courierCommitment),
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 5: confirmDelivery
+// ═══════════════════════════════════════════════════════════════════════════
+// Courier confirms delivery
+// Witness: courierSecret
+// Checks: status == OutForDelivery, nullifier not used
+// Effects: marks nullifier used, sets status = Delivered
+
+export circuit confirmDelivery(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.OutForDelivery, "Order must be in OutForDelivery status");
+  
+  // Get courier secret from witness
+  const courierSecret = get_courier_secret();
+  
+  // Derive delivery nullifier
+  const deliveryNullifier = derive_delivery_nullifier(courierSecret, orderId);
+  
+  // Check nullifier hasn't been used
+  assert(!usedNullifiers.member(disclose(deliveryNullifier)), "Delivery already confirmed");
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.Delivered,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+  usedNullifiers.insert(disclose(deliveryNullifier));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 6: requestReturn
+// ═══════════════════════════════════════════════════════════════════════════
+// Buyer requests a return
+// Witness: buyerSecret
+// Checks: status == Delivered, nullifier not used
+// Effects: marks nullifier used, sets status = ReturnRequested
+
+export circuit requestReturn(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.Delivered, "Order must be in Delivered status");
+  
+  // Get buyer secret from witness
+  const buyerSecret = get_buyer_secret();
+  
+  // Verify buyer identity by checking commitment matches
+  const expectedBuyerCommitment = derive_buyer_commitment(buyerSecret, orderId);
+  assert(
+    disclose(expectedBuyerCommitment) == order.buyerCommitment,
+    "Invalid buyer credentials"
+  );
+  
+  // Derive return nullifier
+  const returnNullifier = derive_return_nullifier(buyerSecret, orderId);
+  
+  // Check nullifier hasn't been used
+  assert(!usedNullifiers.member(disclose(returnNullifier)), "Return already requested");
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.ReturnRequested,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+  usedNullifiers.insert(disclose(returnNullifier));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 7: approveReturn
+// ═══════════════════════════════════════════════════════════════════════════
+// Merchant approves return with return destination
+// NOTE: Return destination is committed but NOT revealed to buyer
+// Witness: merchantSecret, returnDestination
+// Checks: status == ReturnRequested
+// Effects: stores returnCommitment, sets status = ReturnApproved
+
+export circuit approveReturn(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.ReturnRequested, "Order must be in ReturnRequested status");
+  
+  // Get witness inputs
+  const merchantSecret = get_merchant_secret();
+  const returnDest = get_return_destination();
+  
+  // Verify merchant identity
+  const expectedMerchantCommitment = derive_merchant_commitment(merchantSecret, orderId);
+  assert(
+    disclose(expectedMerchantCommitment) == order.merchantCommitment,
+    "Invalid merchant credentials"
+  );
+  
+  // Derive return commitment (hides return destination from buyer)
+  const returnCommitment = derive_return_commitment(orderId, returnDest);
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.ReturnApproved,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: disclose(returnCommitment)
+  };
+  
+  orders.insert(oid, updatedOrder);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 8: confirmReturnReceived
+// ═══════════════════════════════════════════════════════════════════════════
+// Merchant confirms return was received
+// Witness: merchantSecret
+// Checks: status == ReturnApproved, nullifier not used
+// Effects: marks nullifier used, sets status = Returned
+
+export circuit confirmReturnReceived(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Verify correct state transition
+  assert(order.status == OrderStatus.ReturnApproved, "Order must be in ReturnApproved status");
+  
+  // Get merchant secret from witness
+  const merchantSecret = get_merchant_secret();
+  
+  // Verify merchant identity
+  const expectedMerchantCommitment = derive_merchant_commitment(merchantSecret, orderId);
+  assert(
+    disclose(expectedMerchantCommitment) == order.merchantCommitment,
+    "Invalid merchant credentials"
+  );
+  
+  // Derive return receipt nullifier
+  const returnReceiptNullifier = derive_return_receipt_nullifier(merchantSecret, orderId);
+  
+  // Check nullifier hasn't been used
+  assert(!usedNullifiers.member(disclose(returnReceiptNullifier)), "Return receipt already confirmed");
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.Returned,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+  usedNullifiers.insert(disclose(returnReceiptNullifier));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CIRCUIT 9: closeOrder
+// ═══════════════════════════════════════════════════════════════════════════
+// Close an order (can be called after Delivered or Returned)
+// This is a simple state transition with no additional privacy requirements
+
+export circuit closeOrder(orderId: Field): [] {
+  const oid = disclose(orderId);
+  
+  // Get current order state
+  const order = orders.lookup(oid);
+  
+  // Can close from Delivered or Returned status
+  assert(
+    order.status == OrderStatus.Delivered || order.status == OrderStatus.Returned,
+    "Order must be in Delivered or Returned status"
+  );
+  
+  // Update order
+  const updatedOrder = OrderState {
+    status: OrderStatus.Closed,
+    buyerCommitment: order.buyerCommitment,
+    paymentCommitment: order.paymentCommitment,
+    shippingCommitment: order.shippingCommitment,
+    merchantCommitment: order.merchantCommitment,
+    shipmentCommitment: order.shipmentCommitment,
+    courierCommitment: order.courierCommitment,
+    returnCommitment: order.returnCommitment
+  };
+  
+  orders.insert(oid, updatedOrder);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PURE CIRCUITS FOR CLIENT-SIDE COMPUTATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Compute buyer commitment (for client-side verification)
+export pure circuit compute_buyer_commitment(buyerSecret: Bytes<32>): Bytes<32> {
+  return persistentCommit<Bytes<8>>(pad(8, "BUYER"), buyerSecret);
+}
+
+// Compute payment commitment (for client-side verification)
+export pure circuit compute_payment_commitment(orderId: Field, paymentRef: Bytes<32>): Bytes<32> {
+  const preimage = PaymentPreimage {
+    domainSep: pad(8, "PAYMENT"),
+    orderId: orderId,
+    paymentRef: paymentRef
+  };
+  return persistentCommit<PaymentPreimage>(preimage, pad(32, ""));
+}
+
+// Compute shipping commitment (for client-side verification)
+export pure circuit compute_shipping_commitment(orderId: Field, shippingAddr: Bytes<32>): Bytes<32> {
+  const preimage = ShippingPreimage {
+    domainSep: pad(8, "SHIPPING"),
+    orderId: orderId,
+    shippingAddr: shippingAddr
+  };
+  return persistentCommit<ShippingPreimage>(preimage, pad(32, ""));
+}
